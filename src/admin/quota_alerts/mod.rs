@@ -26,8 +26,9 @@ use super::{AdminState, error::AdminServiceError};
 use delivery::FeishuChannel;
 use model::{AccountUsage, PoolOverview};
 pub use model::{
-    AlertSettings, BalanceRound, BalanceSample, UNKNOWN_CYCLE_QUOTA_EXCEEDED_MAX_SECS,
-    parse_quota_exceeded_timestamp, quota_exceeded_episode, valid_reset_timestamp,
+    AlertSettings, BalanceRound, BalanceSample,
+    UNKNOWN_CYCLE_QUOTA_EXCEEDED_MAX_SECS, parse_quota_exceeded_timestamp,
+    quota_exceeded_episode, valid_reset_timestamp,
 };
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -56,12 +57,25 @@ struct PersistentState {
 }
 
 struct Store {
-    connection: Connection,
+    connection: Option<Connection>,
     state: PersistentState,
 }
 
 impl Store {
     fn open(path: &Path) -> Result<Self, String> {
+        if crate::storage::is_enabled() {
+            let state: PersistentState = match crate::storage::load_state(
+                crate::storage::QUOTA_ALERTS_KEY,
+            ) {
+                Ok(state) => state.unwrap_or_default(),
+                Err(error) => return Err(format!("读取额度告警状态失败：{error:#}")),
+            };
+            state.settings.validate()?;
+            return Ok(Self {
+                connection: None,
+                state,
+            });
+        }
         let connection = Connection::open(path).map_err(storage_error)?;
         connection
             .busy_timeout(Duration::from_secs(2))
@@ -85,13 +99,26 @@ impl Store {
             None => PersistentState::default(),
         };
         state.settings.validate()?;
-        Ok(Self { connection, state })
+        Ok(Self {
+            connection: Some(connection),
+            state,
+        })
     }
 
     fn save(&mut self, state: PersistentState) -> Result<(), String> {
+        if crate::storage::is_enabled() {
+            crate::storage::save_state(crate::storage::QUOTA_ALERTS_KEY, &state)
+                .map_err(|error| format!("额度告警持久化失败：{error:#}"))?;
+            self.state = state;
+            return Ok(());
+        }
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or_else(|| "额度告警连接不可用".to_string())?;
         let data =
             serde_json::to_string(&state).map_err(|_| "额度告警状态序列化失败".to_string())?;
-        self.connection
+        connection
             .execute(
                 "INSERT INTO quota_alert_state (id, data) VALUES (1, ?1)
              ON CONFLICT(id) DO UPDATE SET data = excluded.data",
@@ -227,19 +254,15 @@ impl QuotaAlerts {
     ) -> PoolOverview {
         let accounts = self
             .manager
-            .snapshot()
-            .entries
+            .quota_overview_snapshot()
             .into_iter()
             .filter_map(|entry| {
-                let episode = if entry.disabled {
-                    let episode = quota_exceeded_episode(&entry)?;
-                    if quota_exceeded_cycle_ended(&episode, entry.id, round, now) {
+                let episode = entry.episode;
+                if let Some(episode) = episode.as_deref() {
+                    if quota_exceeded_cycle_ended(episode, entry.id, round, now) {
                         return None;
                     }
-                    Some(episode)
-                } else {
-                    None
-                };
+                }
                 Some(AccountUsage::from_sample(
                     entry.id,
                     entry
@@ -369,6 +392,10 @@ impl QuotaAlerts {
             }
             (runtime.store.state.settings.clone(), runtime.revision)
         };
+        if !settings.account.enabled && !settings.pool.enabled {
+            // 两种告警模式都关闭时没有任何候选接收者，跳过池概览构建。
+            return Ok(());
+        }
         let now = chrono::Utc::now().timestamp();
         let overview = self.overview(Some(round), &settings, now);
         let candidates = {

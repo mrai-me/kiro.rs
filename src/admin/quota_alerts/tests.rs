@@ -561,6 +561,8 @@ fn corrupt_state_is_not_silently_reset() {
         let store = Store::open(&path).unwrap();
         store
             .connection
+            .as_ref()
+            .expect("sqlite storage")
             .execute(
                 "INSERT INTO quota_alert_state VALUES (1, 'invalid json')",
                 [],
@@ -585,6 +587,8 @@ async fn failed_persistence_stops_automatic_delivery_and_keeps_memory_dedup() {
         .lock()
         .store
         .connection
+        .as_ref()
+        .expect("sqlite storage")
         .execute_batch("PRAGMA query_only = ON;")
         .unwrap();
     let now = chrono::Utc::now().timestamp();
@@ -607,6 +611,8 @@ async fn configuration_write_failure_does_not_change_live_settings_or_channel() 
         .lock()
         .store
         .connection
+        .as_ref()
+        .expect("sqlite storage")
         .execute_batch("PRAGMA query_only = ON;")
         .unwrap();
     let mut updated = AlertSettings::default();
@@ -648,6 +654,25 @@ async fn missing_channel_after_restart_still_allows_disabling_each_mode() {
         })
         .unwrap();
     assert!(!response.settings.pool.enabled);
+}
+
+#[tokio::test]
+async fn process_round_skips_when_both_alert_modes_disabled() {
+    let alerts = create(Path::new(":memory:"));
+    let (url, received, task) = webhook(json!({"code": 0})).await;
+    {
+        let mut runtime = alerts.runtime.lock();
+        runtime.channel.webhook = url;
+        let mut disabled = settings();
+        disabled.account.enabled = false;
+        disabled.pool.enabled = false;
+        runtime.store.state.settings = disabled;
+    }
+    let now = chrono::Utc::now().timestamp();
+    alerts.process_round(&round(now)).await.unwrap();
+    assert!(received.lock().is_empty());
+    assert!(alerts.response().last_delivery.is_none());
+    task.abort();
 }
 
 #[tokio::test]

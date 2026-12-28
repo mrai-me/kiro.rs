@@ -127,6 +127,12 @@ docker compose logs --tail=200 kiro-rs
 KIRO_RS_IMAGE=zyphrzero/kiro-rs:0.7.3 docker compose up -d
 ```
 
+GHCR 镜像提供 `linux/amd64` 与 `linux/arm64` 多架构 manifest（`main` / `master` 均发布 `:latest`）：
+
+```bash
+docker pull ghcr.io/khoandev/kiro.rs:latest
+```
+
 ### 下载二进制
 
 正式版本会在 [GitHub Release](https://github.com/ZyphrZero/kiro.rs/releases/latest) 中发布以下平台产物：
@@ -294,6 +300,12 @@ codex
 <a id="api-routes"></a>
 ## API 路由
 
+### 健康检查
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/health` | 无需认证。启用 PostgreSQL 时执行 `SELECT 1`，成功返回 `200`、失败或超时返回 `503`；未启用时返回 `200` 且 `db` 为 `file` |
+
 ### Anthropic 兼容
 
 | 方法 | 路径 | 说明 |
@@ -407,6 +419,23 @@ Admin API 鉴权同样支持：
 
 非空的 `config.apiKey` 每次启动都会同步为不可删除、可轮换的系统 Key `id=0`。手动修改配置后，旧系统 Key 立即失效，新值自动启用；已有名称、描述、分组和累计统计会保留。Admin 面板新建或轮换的客户端 Key 统一以 `sk-` 开头，但请求鉴权不会对任何已存储 Key 强制检查前缀。`adminApiKey` 独立用于 Admin UI / Admin API 登录，不参与 `/v1` 业务流量鉴权。
 
+### PostgreSQL 存储
+
+设置 `KIRO_RS_DATABASE_URL`（未设置时回退 `DATABASE_URL`）即可把除 `config.json` 外的持久化状态改用 PostgreSQL，不再读写对应本地 JSON/JSONL（`config.json` 始终从本地文件读取并保存）：
+
+```bash
+KIRO_RS_DATABASE_URL='postgres://kiro:password@127.0.0.1:5432/kiro' ./kiro-rs
+```
+
+- 支持 `postgres://` / `postgresql://` URI 与 SSL（`sslmode` 等参数，内置 webpki 根证书）。
+- 启动时自动建表：`kiro_rs_state`（JSONB 状态文档）与 `kiro_rs_usage`（用量明细）。
+- 写入 PostgreSQL 的内容：凭据、凭据统计缓存、客户端 API Key、分组、代理池、余额缓存、`cache_metering` 快照、额度告警去重状态以及请求用量日志与聚合。
+- `config.json` 始终保留文件配置：即使启用 PostgreSQL，仍读取 `--config` 指定的 `config.json`（缺省自动生成），修改配置后重启生效。
+- 首次启动若库中没有凭据：已有本地 `credentials.json` 时自动导入 PostgreSQL；文件不存在时创建空凭据状态。之后凭据等其他状态以数据库为准，不再读写对应本地 JSON。
+- 用量清理按 `usageLogRetentionDays` 删除 `kiro_rs_usage` 中的过期记录，启动时从数据库重建聚合。
+- `traces.db`（请求追踪）与 `costs.db`（账号成本）在启用对应功能时仍使用本地 SQLite。
+- 多个副本可共享同一个 PostgreSQL；额度告警通知实例仍请只保留一个（其余副本设置 `KIRO_RS_QUOTA_ALERT_NOTIFIER=false`）。
+
 ### 后台余额刷新
 
 启用 Admin API 后，默认在启动约 3 秒后执行首次余额刷新，随后每轮刷新完成后等待 300 秒再开始下一轮。可在 `config.json` 设置 `"balanceRefreshIntervalSecs": 1800`（30 分钟）或 `3600`（1 小时）；设为 `0` 时不创建后台任务，也不执行首次刷新。
@@ -420,6 +449,8 @@ KIRO_RS_BALANCE_REFRESH_INTERVAL_SECS=1800 ./kiro-rs
 优先级为 **`config.json` 显式值 > 环境变量 > 默认 300 秒**，修改后需重启。使用环境变量时请省略配置文件中的该字段（包括从 `config.example.json` 复制的值）。值必须是非负整数；配置文件类型错误或实际使用的环境变量值无效时，启动会报错，不会静默回退。
 
 间隔不包含每轮刷新耗时：一轮耗时 2 分钟、间隔设为 30 分钟时，相邻两轮开始时间约相隔 32 分钟。余额缓存 TTL 仍为 5 分钟，面板/API 按需查询和手动刷新不受影响。关闭后台余额刷新也会停止由该任务执行的 `quotaResetRecoveryEnabled` 月度额度恢复检查，不影响其它后台任务。
+
+每轮后台刷新会重新查询所有启用凭据的额度；额度耗尽（且未开启超额）时自动以 `QuotaExceeded` 禁用该账号，等待上游 `nextResetAt` 后再恢复探测。Token 刷新请求返回上游 HTTP 403 时，该凭据进入 300 秒临时冷却后重试刷新，不计入永久刷新失败次数，也不会因此禁用凭据。
 
 ### 额度阈值告警（飞书）
 
@@ -443,7 +474,7 @@ KIRO_RS_BALANCE_REFRESH_INTERVAL_SECS=1800 ./kiro-rs
 - 单次 HTTP 超时 10 秒，网络错误、429、5xx 等最多尝试 3 次；签名等业务错误不会盲目重试。只有 HTTP 成功且飞书业务码为 0 才记为成功。失败保留档位供后续轮次重试，并展示最近结果。测试在后台发送，不消耗告警档位。
 - 请求超时或“已投递、落盘前崩溃”仍可能重复投递，不能保证 exactly-once。若持久化损坏或写入失败，停止自动发送并明确报错，不静默清空去重状态；修复存储后重启。
 
-设置、去重状态、池冷却及最近发送结果保存在凭据目录的 `quota_alerts.db`（SQLite，包含 WAL 边车文件），部署时须持久化该目录。**多副本请仅指定一个通知实例**：其它副本设置 `KIRO_RS_QUOTA_ALERT_NOTIFIER=false`（或 `0`）；默认 `true`。本实现不提供跨进程选主，不应让多个通知实例共用同一个状态文件。
+设置、去重状态、池冷却及最近发送结果保存在凭据目录的 `quota_alerts.db`（SQLite，包含 WAL 边车文件）；启用 PostgreSQL 存储时改存 `kiro_rs_state`。部署时须持久化对应存储。**多副本请仅指定一个通知实例**：其它副本设置 `KIRO_RS_QUOTA_ALERT_NOTIFIER=false`（或 `0`）；默认 `true`。本实现不提供跨进程选主，不应让多个通知实例共用同一个状态文件。
 
 Admin API（均使用现有 Admin 鉴权）：
 
