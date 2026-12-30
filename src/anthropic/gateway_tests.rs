@@ -73,6 +73,7 @@ enum Mode {
     RefusedWithInvalidTool,
     RefusedWithEmptyTool,
     RefusedBare,
+    ModelAccessRestricted,
     /// `claude-opus-5.5` 返回思考后 CYBER 拒答；回退到 `claude-opus-4.8` 时正常作答。
     RefusalFallbackCyber,
     /// `claude-opus-5.5` 返回 BIO 拒答（显式高危类别，不应自动回退）。
@@ -735,6 +736,12 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
             if matches!(mode, Mode::NoProviderUsage) {
                 return Response::new(Body::from(frame("assistantResponseEvent", json!({"content": "ok"}))));
             }
+            if matches!(mode, Mode::ModelAccessRestricted) {
+                return Response::new(Body::from(frame("metadataEvent", json!({
+                    "stopReason": "CONTENT_FILTERED",
+                    "stopDetails": {"refusal": {"explanation": "Your access to this model is restricted."}}
+                }))));
+            }
             if matches!(mode, Mode::Refused | Mode::RefusedWithSearch | Mode::RefusedWithPartialTool | Mode::RefusedWithInvalidTool | Mode::RefusedWithEmptyTool | Mode::RefusedBare) {
                 let mut bytes = Vec::new();
                 if matches!(mode, Mode::RefusedWithSearch) {
@@ -1177,6 +1184,50 @@ async fn gateway_damaged_frames_are_errors_not_success() {
 }
 
 #[tokio::test]
+async fn model_access_restriction_preserves_refusal_without_replay() {
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    for (stream, search) in [(false, false), (true, false), (false, true), (true, true)] {
+        let f = fixture(Mode::ModelAccessRestricted).await;
+        let store = Arc::new(TraceStore::open_in_memory().unwrap());
+        let fallback = RefusalFallbackManager::new(RefusalFallbackConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let state = f.state.clone()
+            .with_trace_store(Some(store.clone()))
+            .with_refusal_fallback(Some(fallback));
+        let mut payload = json!({
+            "model": "claude-opus-5-5", "max_tokens": 64, "stream": stream,
+            "messages": [{"role":"user","content":"hello"}]
+        });
+        if search {
+            payload["tools"] = json!([
+                {"type":"web_search_20250305","name":"web_search"},
+                {"name":"run","description":"test","input_schema":{"type":"object","properties":{}}}
+            ]);
+        }
+        let response = post_messages(
+            axum::extract::State(state),
+            Extension(key()),
+            Json(serde_json::from_value(payload).unwrap()),
+        ).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(body.contains(r#""refusal""#), "{body}");
+        assert_eq!(f.calls.load(Ordering::Relaxed), 1);
+        let (records, count) = store.query_paged(&TraceQuery { limit: 10, ..Default::default() });
+        assert_eq!(count, 1);
+        assert_eq!(records[0].final_status, "error");
+        assert_eq!(records[0].error_type.as_deref(), Some("model_access_restricted"));
+        assert_eq!(records[0].stop_reason.as_deref(), Some("refusal"));
+        let manager = f.state.kiro_provider.as_ref().unwrap().token_manager();
+        assert!(!manager.has_available_credentials(Some("claude-opus-5.5"), None));
+        assert!(manager.has_available_credentials(Some("claude-opus-4.8"), None));
+    }
+}
+
+#[tokio::test]
 async fn gateway_content_filter_is_reported_instead_of_output_limit_or_success() {
     // 只有 reasoning + CONTENT_FILTERED（带 tokenUsage、无 refusal 详情）：
     // 必须报告为拒答，不得伪造 max_tokens / 成功结束，也不泄露上游私有字段。
@@ -1288,6 +1339,61 @@ async fn gateway_content_filter_refusal_is_not_a_successful_end_turn() {
     let responses = text(request(f.state.clone(), "responses", true).await).await;
     assert!(responses.contains("event: response.incomplete"), "{responses}");
     assert!(responses.contains(r#""reason":"content_filter""#), "{responses}");
+}
+
+#[tokio::test]
+async fn gateway_refusal_ban_keywords_apply_to_each_response_path() {
+    for stream in [false, true] {
+        for search in [false, true] {
+            let mut config = Config::default();
+            config.suspended_detection_enabled = true;
+            config.suspended_ban_keywords = vec!["MODEL cannot continue".into()];
+            let f = fixture_with_config(Mode::Refused, config).await;
+            let mut payload = json!({
+                "model": "gpt-5.6-sol", "max_tokens": 64, "stream": stream,
+                "messages": [{"role":"user","content":"hello"}]
+            });
+            if search {
+                payload["tools"] = json!([
+                    {"type":"web_search_20250305","name":"web_search"},
+                    {"name":"run","description":"test","input_schema":{"type":"object"}}
+                ]);
+            }
+            let response = post_messages(
+                axum::extract::State(f.state.clone()),
+                Extension(key()),
+                Json(serde_json::from_value(payload).unwrap()),
+            ).await;
+            let body = body_string(response).await;
+            assert!(body.contains(r#""refusal""#), "{body}");
+            let manager = f.state.kiro_provider.as_ref().unwrap().token_manager();
+            let snapshot = manager.snapshot();
+            assert_eq!(
+                snapshot.entries[0].disabled_reason.as_deref(), Some("Suspended"),
+                "stream={stream} search={search}"
+            );
+            assert!(!manager.has_available_credentials(None, None));
+        }
+    }
+}
+
+#[tokio::test]
+async fn gateway_refusal_ban_keywords_require_enabled_matching_metadata() {
+    for (mode, enabled, keyword) in [
+        (Mode::Refused, false, "cannot continue"),
+        (Mode::Refused, true, "unrelated"),
+        (Mode::RefusedBare, true, "CONTENT_FILTERED"),
+        (Mode::NoProviderUsage, true, "ok"),
+    ] {
+        let mut config = Config::default();
+        config.suspended_detection_enabled = enabled;
+        config.suspended_ban_keywords = vec![keyword.into()];
+        let f = fixture_with_config(mode, config).await;
+        let response = request(f.state.clone(), "messages", false).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let manager = f.state.kiro_provider.as_ref().unwrap().token_manager();
+        assert!(manager.has_available_credentials(None, None));
+    }
 }
 
 #[tokio::test]

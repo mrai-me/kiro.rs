@@ -1608,6 +1608,27 @@ fn create_ping_sse() -> Bytes {
     Bytes::from("event: ping\ndata: {\"type\": \"ping\"}\n\n")
 }
 
+/// HTTP 2xx 已跳过 provider 的错误响应检测。只检查上游拒答字段，
+/// 避免用户可控的正文、工具参数或合成的默认拒答文案触发封禁。
+pub(super) fn check_refusal_ban_keywords(
+    provider: &crate::kiro::provider::KiroProvider,
+    credential_id: u64,
+    model: &str,
+    group: Option<&str>,
+    refusal: &crate::kiro::model::events::Refusal,
+) {
+    let manager = provider.token_manager();
+    if manager.get_suspended_detection_enabled()
+        && [refusal.category.as_deref(), refusal.explanation.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|value| manager.matches_suspended_ban_keywords(value))
+    {
+        let upstream_model = super::converter::map_model(model);
+        manager.report_suspended_for_request(credential_id, upstream_model.as_deref(), group);
+    }
+}
+
 /// 创建 SSE 事件流
 #[allow(clippy::too_many_arguments)]
 fn create_sse_stream(
@@ -1698,6 +1719,14 @@ fn create_sse_stream(
                                                 if let Some((error, failure)) = upstream_event_error(&event) {
                                                     let bytes = settlement.interrupt(&mut ctx, events, &failure, &error, sent_bytes);
                                                     return Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, settlement, sent_bytes, attempt_bytes, provider, group, refusal_fallback)));
+                                                }
+                                                if let Event::Metadata(metadata) = &event
+                                                    && let Some(info) = metadata.content_filter_refusal_info()
+                                                {
+                                                    check_refusal_ban_keywords(
+                                                        &provider, settlement.credential_id, &ctx.model,
+                                                        group.as_deref(), &info,
+                                                    );
                                                 }
                                                 let generated = ctx.process_kiro_event(&event);
                                                 // 结构化模式下内容被缓冲，首字时间在流末真正发出时再记
@@ -1842,7 +1871,12 @@ fn create_sse_stream(
                             let final_events = settlement.finish_structured(final_events);
                             settlement.tracer.mark_first_content(&final_events);
                             settlement.update(&ctx, sent_bytes);
-                            if let Some(message) = ctx.tool_stream_refusal_message() {
+                            if ctx.is_model_access_restricted() {
+                                if let Some(model) = super::converter::map_model(&ctx.model) {
+                                    provider.token_manager().report_model_access_restricted(settlement.credential_id, &model);
+                                }
+                                settlement.finish("error", "error", Some(outcome::MODEL_ACCESS_RESTRICTED), ctx.refusal_detail().as_deref(), None);
+                            } else if let Some(message) = ctx.tool_stream_refusal_message() {
                                 settlement.finish(
                                     "error", "interrupted", Some("upstream_refusal"), Some(message), None,
                                 );
@@ -2510,6 +2544,9 @@ async fn execute_non_stream_request_inner(
                                         "上游内容过滤拒答: {}",
                                         crate::kiro::model::events::MetadataEvent::format_refusal_detail(&info)
                                     );
+                                    check_refusal_ban_keywords(
+                                        &provider, credential_id, model, group.as_deref(), &info,
+                                    );
                                     refusal_info = Some(info);
                                 }
                             }
@@ -2581,10 +2618,14 @@ async fn execute_non_stream_request_inner(
 
         decoder.finish_cost(true).await;
         let refused = refusal_info.is_some();
+        let restriction = refusal_info.as_ref().filter(|r| r.is_model_access_restricted());
+        if restriction.is_some() && let Some(upstream) = super::converter::map_model(model) {
+            provider.token_manager().report_model_access_restricted(credential_id, &upstream);
+        }
 
         // 非流式路径尚未向客户端发送任何字节：若命中允许回退的 CONTENT_FILTERED 且未产出可见正文/工具，
         // 自动切换目标模型重跑一次。
-        if refused && text_content.trim().is_empty() && !has_tool_use {
+        if refused && restriction.is_none() && text_content.trim().is_empty() && !has_tool_use {
             let category = refusal_info
                 .as_ref()
                 .and_then(|r| r.category.as_deref());
@@ -2810,6 +2851,7 @@ async fn execute_non_stream_request_inner(
             }
         }
 
+        let status = if restriction.is_some() { "error" } else { "success" };
         hook.record(
             credential_id,
             final_input_tokens,
@@ -2817,14 +2859,14 @@ async fn execute_non_stream_request_inner(
             cache_creation_tokens,
             cache_read_tokens,
             credits,
-            "success",
+            status,
         );
         tracer.set_returned_thinking(returned_thinking_mode, returned_thinking_chars);
         tracer.set_stop_reason(&stop_reason);
         tracer.finalize(
-            "success",
-            None,
-            None,
+            status,
+            restriction.map(|_| outcome::MODEL_ACCESS_RESTRICTED),
+            restriction.and_then(|r| r.explanation.as_deref()),
             None,
             TraceUsage {
                 input_tokens: final_input_tokens.max(0) as u64,
